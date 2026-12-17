@@ -99,7 +99,7 @@ impl<'de> Deserializer<'de> {
         f: impl for<'document> FnOnce(&mut DeserializerFromEvents<'de, 'document>) -> Result<T>,
     ) -> Result<T> {
         let mut pos = 0;
-        let mut jumpcount = 0;
+        let mut visitcount = 0;
 
         match self.progress {
             Progress::Iterable(_) => return Err(error::new(ErrorImpl::MoreThanOneDocument)),
@@ -107,7 +107,7 @@ impl<'de> Deserializer<'de> {
                 let t = f(&mut DeserializerFromEvents {
                     document: &document,
                     pos: &mut pos,
-                    jumpcount: &mut jumpcount,
+                    visitcount: &mut visitcount,
                     path: Path::Root,
                     remaining_depth: 128,
                     current_enum: None,
@@ -127,7 +127,7 @@ impl<'de> Deserializer<'de> {
         let t = f(&mut DeserializerFromEvents {
             document: &document,
             pos: &mut pos,
-            jumpcount: &mut jumpcount,
+            visitcount: &mut visitcount,
             path: Path::Root,
             remaining_depth: 128,
             current_enum: None,
@@ -431,7 +431,10 @@ pub(crate) enum Event<'de> {
 struct DeserializerFromEvents<'de, 'document> {
     document: &'document Document<'de>,
     pos: &'document mut usize,
-    jumpcount: &'document mut usize,
+    // Number of events consumed so far, including events re-read through
+    // aliases. Bounding this (rather than the number of alias jumps) keeps a
+    // single alias to a large anchored subtree from expanding without limit.
+    visitcount: &'document mut usize,
     path: Path<'document>,
     remaining_depth: u8,
     current_enum: Option<CurrentEnum<'document>>,
@@ -463,28 +466,27 @@ impl<'de, 'document> DeserializerFromEvents<'de, 'document> {
     }
 
     fn next_event_mark(&mut self) -> Result<(&'document Event<'de>, Mark)> {
-        self.peek_event_mark().map(|(event, mark)| {
-            *self.pos += 1;
-            self.current_enum = None;
-            (event, mark)
-        })
+        let (event, mark) = self.peek_event_mark()?;
+        *self.visitcount += 1;
+        if *self.visitcount > self.document.events.len() * 100 {
+            return Err(error::new(ErrorImpl::RepetitionLimitExceeded));
+        }
+        *self.pos += 1;
+        self.current_enum = None;
+        Ok((event, mark))
     }
 
     fn jump<'anchor>(
         &'anchor mut self,
         pos: &'anchor mut usize,
     ) -> Result<DeserializerFromEvents<'de, 'anchor>> {
-        *self.jumpcount += 1;
-        if *self.jumpcount > self.document.events.len() * 100 {
-            return Err(error::new(ErrorImpl::RepetitionLimitExceeded));
-        }
         match self.document.aliases.get(pos) {
             Some(found) => {
                 *pos = *found;
                 Ok(DeserializerFromEvents {
                     document: self.document,
                     pos,
-                    jumpcount: self.jumpcount,
+                    visitcount: self.visitcount,
                     path: Path::Alias { parent: &self.path },
                     remaining_depth: self.remaining_depth,
                     current_enum: None,
@@ -666,7 +668,7 @@ impl<'de, 'document, 'seq> de::SeqAccess<'de> for SeqAccess<'de, 'document, 'seq
                 let mut element_de = DeserializerFromEvents {
                     document: self.de.document,
                     pos: self.de.pos,
-                    jumpcount: self.de.jumpcount,
+                    visitcount: self.de.visitcount,
                     path: Path::Seq {
                         parent: &self.de.path,
                         index: self.len,
@@ -720,7 +722,7 @@ impl<'de, 'document, 'map> de::MapAccess<'de> for MapAccess<'de, 'document, 'map
         let mut value_de = DeserializerFromEvents {
             document: self.de.document,
             pos: self.de.pos,
-            jumpcount: self.de.jumpcount,
+            visitcount: self.de.visitcount,
             path: if let Some(key) = self.key.and_then(|key| str::from_utf8(key).ok()) {
                 Path::Map {
                     parent: &self.de.path,
@@ -757,7 +759,7 @@ impl<'de, 'document, 'variant> de::EnumAccess<'de> for EnumAccess<'de, 'document
         let visitor = DeserializerFromEvents {
             document: self.de.document,
             pos: self.de.pos,
-            jumpcount: self.de.jumpcount,
+            visitcount: self.de.visitcount,
             path: self.de.path,
             remaining_depth: self.de.remaining_depth,
             current_enum: Some(CurrentEnum {
